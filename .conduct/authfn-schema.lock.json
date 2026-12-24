@@ -1,0 +1,17 @@
+{
+  "authfn": "0.11.0",
+  "plugins": {
+    "@authfn/api-keys": "0.3.3",
+    "@authfn/email-otp": "0.2.2",
+    "@authfn/multi-region": "0.3.0",
+    "@skillplane/authfn-mcp-oauth": "0.0.0"
+  },
+  "pluginNames": [
+    "emailOtp",
+    "apiKey",
+    "skillplaneMcpOAuth",
+    "multiRegion"
+  ],
+  "schemaVersion": 3,
+  "sha256": "10c24382de48a56f4027652226595c0976715981426e877d0afd94d037abf5a3"
+}
