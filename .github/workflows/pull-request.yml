@@ -1,0 +1,223 @@
+name: Pull request checks
+
+on:
+  pull_request:
+  # The merge queue tests each pull request on top of the ones ahead of it. A required
+  # check that does not report here keeps every pull request from landing.
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui-kit-components:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.13.0
+
+      - name: Check new raw controls and styling outside @skillplane/ui
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: node scripts/ui-kit-components.mjs --base "$BASE_SHA"
+
+      - name: Report existing violations
+        if: always()
+        run: node scripts/ui-kit-components.mjs --report >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.9.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.13.0
+          cache: pnpm
+
+      - name: Install dependencies without lifecycle scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Fetch the pinned brand files
+        run: pnpm brand
+
+      - name: Build reviewed native dependencies
+        run: pnpm rebuild esbuild
+
+      - name: Generate framework types
+        run: |
+          pnpm --filter @skillplane/app sync
+          pnpm --filter @skillplane/docs exec fumadocs-mdx
+
+      - name: Check AuthFn schema lock
+        run: pnpm authfn-schema:check
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Verify McpFn adoption
+        run: pnpm mcpfn:verify
+
+      - name: Verify mdfn adoption
+        run: pnpm mdfn:verify
+
+      - name: Verify workspace boundaries
+        run: pnpm boundaries:verify
+
+      - name: Lint design system
+        run: pnpm lint:design-system
+
+      - name: No committed brand copies or hard-coded brand colours
+        run: pnpm brand:check
+
+      - name: Verify canonical bundles across timezones
+        run: |
+          for timezone in UTC Asia/Kolkata America/Los_Angeles; do
+            TZ="$timezone" pnpm --filter @skillplane/storage test:unit
+          done
+
+      - name: Unit tests
+        run: pnpm test:unit
+
+  # The browser e2e and accessibility suites run against a disposable Postgres.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test-password
+          POSTGRES_DB: skillplane_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d skillplane_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://test:test-password@127.0.0.1:5432/skillplane_test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.9.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.13.0
+          cache: pnpm
+
+      - name: Install dependencies without lifecycle scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Fetch the pinned brand files
+        run: pnpm brand
+
+      - name: Build reviewed native dependencies
+        run: pnpm rebuild esbuild
+
+      - name: Generate framework types
+        run: pnpm --filter @skillplane/app sync
+
+      - name: Verify Postgres API and OTP rate limits
+        env:
+          NODE_OPTIONS: --conditions=development
+        run: >-
+          pnpm exec vitest run --maxWorkers=1 --testTimeout=15000 --hookTimeout=30000
+          packages/api/tests/integration/rate-limit.integration.test.ts
+          packages/auth/tests/integration/auth-otp.integration.test.ts
+          packages/db/tests/integration/rate-limit-migration.integration.test.ts
+
+      - name: Verify Postgres skill groups
+        env:
+          NODE_OPTIONS: --conditions=development
+        run: >-
+          pnpm exec vitest run --maxWorkers=1 --testTimeout=15000 --hookTimeout=30000
+          packages/api/tests/integration/skill-groups.integration.test.ts
+
+      - name: Verify Postgres Git sources
+        env:
+          NODE_OPTIONS: --conditions=development
+        run: >-
+          pnpm exec vitest run --maxWorkers=1 --testTimeout=15000 --hookTimeout=30000
+          packages/api/tests/integration/git-sources.integration.test.ts
+          packages/domain/tests/integration/git-sources.integration.test.ts
+          packages/db/tests/integration/git-source-schema.integration.test.ts
+
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Check security reporting links in the docs
+        run: node --test --test-timeout=60000 docs/tests/security-docs.test.mjs
+
+      - name: Accessibility matrix contract
+        run: pnpm exec vitest run tests/accessibility/matrix-contract.test.ts
+
+      - name: Instructions browser e2e
+        run: pnpm test:e2e instructions.spec.ts
+
+      - name: Shell and sign-out browser e2e
+        run: pnpm test:e2e shell.spec.ts
+
+      - name: Connected apps browser e2e
+        run: pnpm test:e2e connected-apps.spec.ts
+
+      - name: Skill groups browser e2e
+        run: pnpm test:e2e groups.spec.ts
+
+      - name: Git sources browser e2e
+        run: pnpm test:e2e git-sources.spec.ts
+
+      - name: Analytics and audit browser e2e
+        run: pnpm test:e2e analytics-audit.spec.ts
+
+      - name: Skill and instructions page accessibility
+        run: pnpm test:a11y --filter skill-pages
+
+      - name: Connected apps accessibility
+        run: pnpm test:a11y --filter connected-apps
+
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-traces
+          path: packages/testing/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

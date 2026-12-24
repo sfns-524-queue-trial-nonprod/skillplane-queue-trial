@@ -1,0 +1,15 @@
+.conduct/
+.data/
+.pnpm-store/
+.svelte-kit/
+.turbo/
+.wrangler/
+build/
+coverage/
+dist/
+dist-worker/
+node_modules/
+playwright-report/
+test-results/
+__snapshots__/
+pnpm-lock.yaml

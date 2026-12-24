@@ -1,0 +1,1071 @@
+import { requireValue } from "./contracts.js";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { bundleEntrypoint } from "@skillplane/storage";
+import {
+  CloudWorkspaceProvider,
+  LocalWorkspaceProvider,
+  LocalStore,
+  Runtime,
+  RuntimeError,
+  workspaceRepository,
+  type WorkspaceRef,
+  type AmendRequest,
+  type CreateRequest,
+  type CloudTransport,
+  workspaceKey,
+} from "./index.js";
+const stores: LocalStore[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.close();
+});
+const request: CreateRequest = {
+  slug: "example",
+  name: "Example",
+  description: "Original immutable description",
+  instructions: "Read this document.",
+  tags: [],
+  assets: [{ path: "references/detail.txt", content: "Details" }],
+  visibility: "private",
+  idempotencyKey: "create-1",
+};
+interface CandidateRow {
+  reviewId: string;
+  state: string;
+  base: string | null;
+  digest: string;
+  expectedUpdatedAt: string;
+  reason: string | null;
+}
+const policyDecision = {
+  outcome: "review_required",
+  reason: "policy_requires_review",
+  matchedRule: null,
+};
+function candidateResult(row: CandidateRow, semanticVersion: string | null) {
+  const published = row.state === "published";
+  return {
+    review: {
+      id: row.reviewId,
+      status: published ? "approved" : "pending",
+      decisionReason: published ? row.reason : null,
+      requestedBy: { actorType: "user", agent: null, model: null },
+      policyDecision,
+      reviewedAt: published ? row.expectedUpdatedAt : null,
+      createdAt: row.expectedUpdatedAt,
+      updatedAt: row.expectedUpdatedAt,
+    },
+    candidate: {
+      id: row.reviewId,
+      revision: 2,
+      semanticVersion,
+      state: row.state,
+      source: "agent_amendment",
+      digest: row.digest,
+      baseVersionId: row.base,
+      proposedBump: "patch",
+      changeSummary: "Amended",
+      createdAt: row.expectedUpdatedAt,
+      publishedAt: published ? row.expectedUpdatedAt : null,
+    },
+  };
+}
+function fixture() {
+  const store = new LocalStore(
+    realpathSync(mkdtempSync(join(tmpdir(), "cloud-contract-"))),
+  );
+  stores.push(store);
+  const local = LocalWorkspaceProvider.create(store, "Backing fixture");
+  const workspace: Extract<
+    WorkspaceRef,
+    {
+      provider: "cloud";
+    }
+  > = {
+    provider: "cloud",
+    profile: "work",
+    endpoint: "https://mcp.example.com/mcp",
+    id: local.workspace.id,
+  };
+  const calls: string[] = [];
+  const listArgs: Record<string, unknown>[] = [];
+  const transport: CloudTransport = {
+    async call(name, args) {
+      calls.push(name);
+      const skillId =
+        (
+          args.skill as
+            | {
+                id: string;
+              }
+            | undefined
+        )?.id ?? String(args.skillId ?? "");
+      if (name === "skill_create") {
+        const input = { ...args };
+        delete input.workspace;
+        delete input.caller;
+        const result = await local.create(input as CreateRequest);
+        const snapshot = await local.retrieve(result.skillId);
+        const now = snapshot.version.createdAt;
+        return {
+          requestId: "request",
+          skill: {
+            id: result.skillId,
+            workspaceId: workspace.id,
+            workspaceSlug: "work",
+            slug: snapshot.bundle.skill.slug,
+            name: snapshot.bundle.skill.name,
+            description: snapshot.bundle.skill.description,
+            tags: snapshot.bundle.skill.tags,
+            visibility: "private",
+            currentVersion: { id: result.versionId, semanticVersion: "1.0.0" },
+            archivedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          version: {
+            id: result.versionId,
+            revision: 1,
+            semanticVersion: "1.0.0",
+            state: "published",
+            source: "human",
+            digest: snapshot.bundle.digest,
+            baseVersionId: null,
+            proposedBump: null,
+            changeSummary: "Created",
+            createdAt: now,
+            publishedAt: now,
+          },
+        };
+      }
+      if (name === "skills_list") {
+        listArgs.push(args);
+        return {
+          requestId: "request",
+          workspace: { id: workspace.id, slug: "work", name: "Work", kind: "personal" },
+          skills: await Promise.all(
+            // The server lists only skills unless the caller selects a kind.
+            (await local.list())
+              .filter((s) => s.kind === (args.kind ?? "skill"))
+              .map(async (s) => {
+                const v = (await local.retrieve(s.id)).version;
+                return {
+                  id: s.id,
+                  workspaceId: workspace.id,
+                  workspaceSlug: "work",
+                  slug: s.slug,
+                  name: s.name,
+                  summary: s.description,
+                  tags: [],
+                  visibility: "private",
+                  ...(s.kind === "instructions" ? { kind: s.kind } : {}),
+                  currentVersion: { id: v.id, semanticVersion: v.semanticVersion },
+                  archivedAt: null,
+                  updatedAt: v.createdAt,
+                };
+              }),
+          ),
+          nextCursor: null,
+        };
+      }
+      if (name === "skill_amend") {
+        const input = { ...args };
+        delete input.caller;
+        const result = await local.amend(input as AmendRequest);
+        const row = requireValue(
+          ((await local.candidates(skillId)) as CandidateRow[]).find(
+            (c) => c.reviewId === result.versionId,
+          ),
+        );
+        return {
+          requestId: "request",
+          skillId,
+          baseVersionId: input.baseVersionId,
+          candidate: {
+            id: result.versionId,
+            revision: 2,
+            state: "candidate",
+            semanticVersion: null,
+            digest: row.digest,
+            proposedBump: input.proposedBump,
+            createdAt: row.expectedUpdatedAt,
+            publishedAt: null,
+          },
+          review: { id: result.versionId, status: "pending" },
+          policyDecision,
+          autoPublished: false,
+        };
+      }
+      if (name === "skill_candidates_list")
+        return {
+          requestId: "request",
+          skillId,
+          candidates: ((await local.candidates(skillId)) as CandidateRow[]).map((c) =>
+            candidateResult(c, null),
+          ),
+          nextCursor: null,
+        };
+      if (name === "skill_candidate_approve") {
+        const published = await local.decide(
+          skillId,
+          String(args.reviewId),
+          String(args.expectedUpdatedAt),
+          true,
+          String(args.reason),
+          String(args.idempotencyKey),
+        );
+        return {
+          requestId: "request",
+          skillId,
+          result: candidateResult(
+            {
+              reviewId: published.id,
+              state: published.state,
+              base: null,
+              digest: published.digest,
+              expectedUpdatedAt: published.createdAt,
+              reason: String(args.reason),
+            },
+            published.semanticVersion,
+          ),
+        };
+      }
+      const selected = args.version as
+        | {
+            versionId?: string;
+          }
+        | undefined;
+      const snapshot = await local.retrieve(skillId, selected?.versionId);
+      const version = snapshot.version;
+      const bundle = snapshot.bundle;
+      if (name === "skill_versions_list")
+        return {
+          requestId: "request",
+          skillId,
+          versions: (await local.versions(skillId)).map((v) => ({
+            ...v,
+            revision: 1,
+            source: "human",
+            baseVersionId: null,
+            proposedBump: null,
+            changeSummary: "Initial version",
+            learningSummary: null,
+            authorType: "user",
+            publishedAt: v.createdAt,
+          })),
+          nextCursor: null,
+        };
+      if (name === "skill_retrieve")
+        return {
+          requestId: "request",
+          skill: {
+            ...snapshot.skill,
+            description: "Mutable catalog description",
+            workspaceId: workspace.id,
+            workspaceSlug: "work",
+            tags: [],
+            visibility: "private",
+          },
+          version: {
+            ...version,
+            revision: 1,
+            byteSize: bundle.bytes.length,
+            manifest: bundle.manifest,
+            publishedAt: version.createdAt,
+          },
+          instructions: new TextDecoder().decode(
+            bundle.files.get(bundleEntrypoint(bundle.skill)),
+          ),
+          files: bundle.manifest.files,
+          context: null,
+        };
+      if (name === "skill_asset_retrieve") {
+        const path = String(args.path);
+        const entry = requireValue(bundle.manifest.files.find((f) => f.path === path));
+        return {
+          requestId: "request",
+          skillId,
+          versionId: version.id,
+          path,
+          mediaType: entry.mediaType,
+          byteSize: entry.byteSize,
+          sha256: entry.sha256,
+          bundleDigest: version.digest,
+          delivery: "text",
+          text: new TextDecoder().decode(bundle.files.get(path)),
+        };
+      }
+      if (name === "skill_usage_report")
+        return {
+          requestId: "request",
+          acceptedId: (
+            args.event as {
+              id: string;
+            }
+          ).id,
+          confidence: "reported",
+          coverage:
+            "Client-reported event; disconnected embedded use is unobservable. Success is not inferred.",
+        };
+      throw new Error(`Unexpected call ${name}`);
+    },
+    async download() {
+      throw new Error("No download expected");
+    },
+  };
+  return {
+    local,
+    store,
+    workspace,
+    transport,
+    calls,
+    listArgs,
+    cloud: new CloudWorkspaceProvider(workspace, transport),
+  };
+}
+// McpTransport's error for a base server whose strict skills_list input
+// schema rejects the kind argument (MCPFN_INVALID_ARGUMENTS in text content).
+const rejection = (property: string) =>
+  new RuntimeError(
+    "CLOUD_REQUEST_REJECTED",
+    JSON.stringify([
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: false,
+          error: {
+            code: "MCPFN_INVALID_ARGUMENTS",
+            message: "Invalid arguments",
+            details: {
+              lifecycleStage: "input-validation",
+              issues: [
+                {
+                  path: "/",
+                  instancePath: "/",
+                  schemaPath: "#/additionalProperties",
+                  keyword: "additionalProperties",
+                  message: `must not have unknown property "${property}"`,
+                  rejectedProperty: property,
+                },
+              ],
+            },
+          },
+        }),
+      },
+    ]),
+  );
+describe("cloud provider transport contract", () => {
+  it("rebuilds an instructions document from its AGENTS.md entrypoint", async () => {
+    const { local, cloud, calls, listArgs } = fixture();
+    const created = await local.create({
+      ...request,
+      kind: "instructions",
+      assets: [],
+      instructions: "# Agents\n\nRun the tests.\n",
+    });
+    const snapshot = await cloud.retrieve(created.skillId);
+    expect(snapshot.skill.kind).toBe("instructions");
+    expect(snapshot.bundle.digest).toBe(
+      (await local.retrieve(created.skillId)).bundle.digest,
+    );
+    expect(calls.filter((name) => name === "skill_asset_retrieve")).toHaveLength(1);
+    // The default listing stays skills-only and sends no kind argument.
+    expect(await cloud.list()).toEqual([]);
+    expect(listArgs.every((args) => args.kind === undefined)).toBe(true);
+    expect((await cloud.list("instructions")).map((item) => item.id)).toEqual([
+      created.skillId,
+    ]);
+    expect(listArgs.at(-1)?.kind).toBe("instructions");
+  });
+  it("reviews instructions documents through ID-only lifecycle operations", async () => {
+    const { cloud, listArgs, workspace } = fixture();
+    const document = "# Agents\n\nRun the tests.\n";
+    const created = await cloud.create({
+      ...request,
+      kind: "instructions",
+      assets: [],
+      instructions: document,
+    });
+    const amended = await cloud.amend({
+      skillId: created.skillId,
+      baseVersionId: created.versionId,
+      proposedBump: "minor",
+      idempotencyKey: "amend-instructions",
+      changes: [
+        {
+          operation: "replace",
+          path: "AGENTS.md",
+          expectedSha256: createHash("sha256").update(document).digest("hex"),
+          content: `${document}\nKeep PRs small.\n`,
+        },
+      ],
+      learning: {
+        summary: "Ask for small PRs",
+        observation: "Large PRs stalled review",
+        rationale: "Smaller changes review faster",
+        confidence: "high",
+        evidence: [],
+        evidenceUnavailableReason: "Editorial update",
+        validation: [],
+        validationNotRunReason: "No executable change",
+      },
+    });
+    expect((await cloud.versions(created.skillId)).map((v) => v.id)).toContain(
+      created.versionId,
+    );
+    const [candidate] = (await cloud.candidates(created.skillId)) as {
+      review: { id: string; updatedAt: string };
+    }[];
+    expect(candidate?.review.id).toBe(amended.versionId);
+    const decision = (await cloud.decide(
+      created.skillId,
+      amended.versionId,
+      candidate?.review.updatedAt ?? "",
+      true,
+      "Clearer guidance",
+      "approve-instructions",
+    )) as { result: { candidate: { state: string; semanticVersion: string } } };
+    expect(decision.result.candidate).toMatchObject({
+      state: "published",
+      semanticVersion: "1.1.0",
+    });
+    const snapshot = await cloud.retrieve(created.skillId);
+    expect(snapshot.skill.kind).toBe("instructions");
+    expect(snapshot.version.id).toBe(amended.versionId);
+    // Membership checks the exact workspace across both kinds.
+    expect(listArgs.map((args) => args.kind)).toContain("instructions");
+    await expect(cloud.candidates("skill:missing")).rejects.toThrow("SKILL_NOT_FOUND");
+    // Projection, sync and usage membership stay skills-only.
+    expect(await cloud.list()).toEqual([]);
+    await expect(
+      cloud.reportUsage({
+        id: randomUUID(),
+        timestamp: new Date().toISOString(),
+        type: "skill_invoked_observed",
+        workspace: (await import("./contracts.js")).workspaceKey(workspace),
+        skillId: created.skillId,
+        versionId: amended.versionId,
+        projectionId: null,
+        installationId: randomUUID(),
+        agent: "codex",
+        model: "unknown",
+        modelTrust: "caller-declared",
+        sessionId: null,
+        delivery: "live-cli",
+        freshness: "verified",
+        confidence: "observed",
+        evidence: null,
+      }),
+    ).rejects.toThrow("SKILL_NOT_FOUND");
+  });
+  it("syncs a published cloud instructions document read as primary or mount", async () => {
+    const { local, cloud, store, workspace } = fixture();
+    const document = "# Agents\n\nRun the tests.\n";
+    const created = await local.create({
+      ...request,
+      slug: "agents",
+      kind: "instructions",
+      assets: [],
+      instructions: document,
+    });
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cloud-instructions-")));
+    const runtime = new Runtime(store, (ref) =>
+      ref.provider === "cloud" ? cloud : new LocalWorkspaceProvider(store, ref.id),
+    );
+    const primary = join(root, "primary");
+    const mounted = join(root, "mounted");
+    mkdirSync(primary);
+    mkdirSync(mounted);
+    runtime.configure(primary, {
+      formatVersion: 1,
+      primary: workspace,
+      instructions: [
+        {
+          adapter: "generic",
+          path: join(root, "out", "AGENTS.md"),
+          artifact: "agents",
+        },
+      ],
+    });
+    const synced = await runtime.syncTargets(primary);
+    expect(synced.instructions.map((r) => [r.skill.id, r.workspace])).toEqual([
+      [created.skillId, workspace],
+    ]);
+    expect(readFileSync(join(root, "out", "AGENTS.md"), "utf8")).toBe(document);
+    // Offline, doctor resolves the cloud name from the identity sync recorded,
+    // and only while the catalog configuration is unchanged.
+    const doctor = async (online: boolean) =>
+      (
+        (await runtime.doctor(online, primary)) as {
+          instructions: { state: string; fileState?: string }[];
+        }
+      ).instructions;
+    expect(await doctor(false)).toEqual([
+      expect.objectContaining({ state: "in-sync" }),
+    ]);
+    // A configuration-only refusal holds offline too, whatever was recorded.
+    const synced1 = runtime.project(primary);
+    runtime.configure(primary, {
+      ...synced1,
+      instructions: [...(synced1.instructions ?? []), ...(synced1.instructions ?? [])],
+    });
+    const duplicate = expect.objectContaining({
+      state: "PROJECTION_COLLISION",
+      fileState: "in-sync",
+    });
+    expect(await doctor(false)).toEqual([duplicate]);
+    expect(await doctor(true)).toEqual([duplicate]);
+    await expect(runtime.syncTargets(primary)).rejects.toMatchObject({
+      code: "PROJECTION_COLLISION",
+    });
+    runtime.configure(primary, synced1);
+    expect(await doctor(false)).toEqual([
+      expect.objectContaining({ state: "in-sync" }),
+    ]);
+    runtime.configure(primary, {
+      ...runtime.project(primary),
+      aliases: { [`${workspaceKey(workspace)}/${created.skillId}`]: "agents" },
+    });
+    expect(await doctor(false)).toEqual([
+      expect.objectContaining({ state: "unverified", fileState: "in-sync" }),
+    ]);
+    expect(await doctor(true)).toEqual([expect.objectContaining({ state: "in-sync" })]);
+    // A namespaced mount and a qualified alias name the same document.
+    const own = LocalWorkspaceProvider.create(store, "Own");
+    runtime.configure(mounted, {
+      formatVersion: 1,
+      primary: own.workspace,
+      mounts: [{ workspace, namespace: "work" }],
+      aliases: { [`${workspaceKey(workspace)}/${created.skillId}`]: "team-agents" },
+      instructions: [
+        {
+          adapter: "generic",
+          path: join(root, "out", "AGENTS.md"),
+          artifact: "team-agents",
+        },
+        {
+          adapter: "generic",
+          path: join(root, "copy", "AGENTS.md"),
+          artifact: "team-agents",
+        },
+      ],
+    });
+    await runtime.syncTargets(mounted);
+    expect(readFileSync(join(root, "copy", "AGENTS.md"), "utf8")).toBe(document);
+    runtime.configure(mounted, {
+      ...runtime.project(mounted),
+      aliases: {},
+      instructions: [
+        {
+          adapter: "generic",
+          path: join(root, "copy", "AGENTS.md"),
+          artifact: "work-agents",
+        },
+      ],
+    });
+    await runtime.syncTargets(mounted);
+    expect(readFileSync(join(root, "copy", "AGENTS.md"), "utf8")).toBe(document);
+    rmSync(root, { recursive: true, force: true });
+  });
+  it("decides a local name offline and trusts a recorded name only while local workspaces agree", async () => {
+    const { cloud, store, workspace } = fixture();
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cloud-offline-")));
+    const own = LocalWorkspaceProvider.create(store, "Own");
+    // Hiding a document from its local workspace stands in for deleting it.
+    const hidden = new Set<string>();
+    const runtime = new Runtime(store, (ref) => {
+      if (ref.provider === "cloud") return cloud;
+      const provider = new LocalWorkspaceProvider(store, ref.id);
+      const list = provider.list.bind(provider);
+      provider.list = async (kind) =>
+        (await list(kind)).filter((skill) => !hidden.has(skill.id));
+      return provider;
+    });
+    const created = await own.create({
+      ...request,
+      slug: "agents",
+      kind: "instructions",
+      assets: [],
+      instructions: "# Agents\n",
+    });
+    const project = join(root, "project");
+    mkdirSync(project);
+    runtime.configure(project, {
+      formatVersion: 1,
+      primary: own.workspace,
+      mounts: [{ workspace }],
+      collisions: "precedence",
+      instructions: [
+        {
+          adapter: "generic",
+          path: join(root, "out", "AGENTS.md"),
+          artifact: "agents",
+        },
+      ],
+    });
+    await runtime.syncTargets(project);
+    const doctor = async (online: boolean) =>
+      (
+        (await runtime.doctor(online, project)) as {
+          instructions: { state: string; fileState?: string }[];
+        }
+      ).instructions;
+    const unverified = [
+      expect.objectContaining({ state: "unverified", fileState: "in-sync" }),
+    ];
+    // The local primary decides the name under precedence, recorded or not.
+    store.delete(`instruction-claims:${project}`);
+    expect(await doctor(false)).toEqual([
+      expect.objectContaining({ state: "in-sync" }),
+    ]);
+    // Under the error policy a cloud document could still collide with it.
+    runtime.configure(project, { ...runtime.project(project), collisions: "error" });
+    expect(await doctor(false)).toEqual(unverified);
+    await runtime.syncTargets(project);
+    expect(await doctor(false)).toEqual([
+      expect.objectContaining({ state: "in-sync" }),
+    ]);
+    // A recorded local document the workspace no longer holds is not trusted.
+    hidden.add(created.skillId);
+    expect(await doctor(false)).toEqual(unverified);
+    const missing = [
+      expect.objectContaining({
+        state: "INSTRUCTIONS_NOT_FOUND",
+        fileState: "in-sync",
+      }),
+    ];
+    expect(await doctor(true)).toEqual(missing);
+    await expect(runtime.syncTargets(project)).rejects.toMatchObject({
+      code: "INSTRUCTIONS_NOT_FOUND",
+    });
+    runtime.configure(project, {
+      ...runtime.project(project),
+      collisions: "precedence",
+    });
+    expect(await doctor(false)).toEqual(unverified);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("trusts a recorded cloud name offline that shadows a later local one under precedence", async () => {
+    const { local, cloud, store, workspace } = fixture();
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cloud-shadow-")));
+    const runtime = new Runtime(store, (ref) =>
+      ref.provider === "cloud" ? cloud : new LocalWorkspaceProvider(store, ref.id),
+    );
+    const document = { ...request, slug: "agents", kind: "instructions" as const };
+    await local.create({ ...document, assets: [], instructions: "# Cloud\n" });
+    const later = LocalWorkspaceProvider.create(store, "Later");
+    await later.create({ ...document, assets: [], instructions: "# Local\n" });
+    const project = join(root, "project");
+    mkdirSync(project);
+    const path = join(root, "out", "AGENTS.md");
+    runtime.configure(project, {
+      formatVersion: 1,
+      primary: workspace,
+      mounts: [{ workspace: later.workspace }],
+      collisions: "precedence",
+      instructions: [{ adapter: "generic", path, artifact: "agents" }],
+    });
+    await runtime.syncTargets(project);
+    expect(readFileSync(path, "utf8")).toBe("# Cloud\n");
+    const states = async () =>
+      (
+        (await runtime.doctor(false, project)) as {
+          instructions: { state: string }[];
+        }
+      ).instructions.map((row) => row.state);
+    expect(await states()).toEqual(["in-sync"]);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("does not trust a recorded cloud name offline when its mount may follow a local holder", async () => {
+    const { local, cloud, store, workspace } = fixture();
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cloud-repeat-")));
+    const runtime = new Runtime(store, (ref) =>
+      ref.provider === "cloud" ? cloud : new LocalWorkspaceProvider(store, ref.id),
+    );
+    const document = { ...request, kind: "instructions" as const, assets: [] };
+    await local.create({ ...document, slug: "agents", instructions: "# Cloud\n" });
+    const later = LocalWorkspaceProvider.create(store, "Later");
+    const project = join(root, "project");
+    mkdirSync(project);
+    runtime.configure(project, {
+      formatVersion: 1,
+      primary: workspace,
+      mounts: [{ workspace: later.workspace }, { workspace, namespace: "work" }],
+      collisions: "precedence",
+      instructions: [
+        {
+          adapter: "generic",
+          path: join(root, "out", "AGENTS.md"),
+          artifact: "work-agents",
+        },
+      ],
+    });
+    await runtime.syncTargets(project);
+    // The local workspace now holds the name ahead of the namespaced mount.
+    await later.create({ ...document, slug: "work-agents", instructions: "# Local\n" });
+    const doctor = async (online: boolean) =>
+      (
+        (await runtime.doctor(online, project)) as {
+          instructions: { state: string }[];
+        }
+      ).instructions.map((row) => row.state);
+    expect(await doctor(false)).toEqual(["unverified"]);
+    expect(await doctor(true)).toEqual(["not-synced"]);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("reports an unrecorded cloud target offline as unverified with its file state", async () => {
+    const { local, cloud, store, workspace } = fixture();
+    await local.create({
+      ...request,
+      slug: "agents",
+      kind: "instructions",
+      assets: [],
+      instructions: "# Agents\n",
+    });
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cloud-unrecorded-")));
+    const runtime = new Runtime(store, (ref) =>
+      ref.provider === "cloud" ? cloud : new LocalWorkspaceProvider(store, ref.id),
+    );
+    const project = join(root, "project");
+    mkdirSync(project);
+    mkdirSync(join(root, "mine"));
+    writeFileSync(join(root, "mine", "AGENTS.md"), "mine\n");
+    runtime.configure(project, {
+      formatVersion: 1,
+      primary: workspace,
+      instructions: [
+        {
+          adapter: "generic",
+          path: join(root, "absent", "AGENTS.md"),
+          artifact: "agents",
+        },
+        {
+          adapter: "generic",
+          path: join(root, "mine", "AGENTS.md"),
+          artifact: "agents",
+        },
+      ],
+    });
+    const doctor = async (online: boolean) =>
+      (
+        (await runtime.doctor(online, project)) as {
+          instructions: { state: string; fileState?: string }[];
+        }
+      ).instructions.map(({ state, fileState }) => ({ state, fileState }));
+    expect(await doctor(false)).toEqual([
+      { state: "unverified", fileState: "not-synced" },
+      { state: "unverified", fileState: "collision" },
+    ]);
+    expect(await doctor(true)).toEqual([
+      { state: "not-synced", fileState: undefined },
+      { state: "collision", fileState: undefined },
+    ]);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("finds no cloud instructions on a server that predates artifact kinds", async () => {
+    const { local, store, workspace, transport } = fixture();
+    await local.create({ ...request, assets: [] });
+    let probes = 0;
+    const preKind = new CloudWorkspaceProvider(workspace, {
+      ...transport,
+      async call(name, args) {
+        if (name === "skills_list" && "kind" in args) {
+          probes += 1;
+          throw rejection("kind");
+        }
+        return transport.call(name, args);
+      },
+    });
+    expect(await preKind.list("instructions")).toEqual([]);
+    expect(await preKind.list("instructions")).toEqual([]);
+    expect(probes).toBe(1);
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cloud-instructions-")));
+    const runtime = new Runtime(store, () => preKind);
+    runtime.configure(root, {
+      formatVersion: 1,
+      primary: workspace,
+      instructions: [
+        { adapter: "generic", path: join(root, "AGENTS.md"), artifact: "example" },
+      ],
+    });
+    // The skill named example is not an instructions document.
+    await expect(runtime.syncTargets(root)).rejects.toMatchObject({
+      code: "INSTRUCTIONS_NOT_FOUND",
+    });
+    // Other listing failures are not mistaken for a pre-kind server.
+    const failing = new CloudWorkspaceProvider(workspace, {
+      ...transport,
+      async call(name, args) {
+        if (name === "skills_list" && "kind" in args)
+          throw new RuntimeError("CLOUD_UNAVAILABLE");
+        return transport.call(name, args);
+      },
+    });
+    await expect(failing.list("instructions")).rejects.toThrow("CLOUD_UNAVAILABLE");
+    rmSync(root, { recursive: true, force: true });
+  });
+  it("keeps membership errors for servers that predate artifact kinds", async () => {
+    const { local, workspace, transport } = fixture();
+    const created = await local.create({ ...request, assets: [] });
+    let probes = 0;
+    const preKind = new CloudWorkspaceProvider(workspace, {
+      ...transport,
+      async call(name, args) {
+        if (name === "skills_list" && "kind" in args) {
+          probes += 1;
+          throw rejection("kind");
+        }
+        return transport.call(name, args);
+      },
+    });
+    const base = await local.retrieve(created.skillId);
+    const amended = await local.amend({
+      skillId: created.skillId,
+      baseVersionId: created.versionId,
+      proposedBump: "patch",
+      idempotencyKey: "amend-pre-kind",
+      changes: [
+        {
+          operation: "replace",
+          path: "SKILL.md",
+          expectedSha256: createHash("sha256")
+            .update(requireValue(base.bundle.files.get("SKILL.md")))
+            .digest("hex"),
+          content: "Read this document twice.",
+        },
+      ],
+      learning: {
+        summary: "Read twice",
+        observation: "One read missed details",
+        rationale: "A second read catches them",
+        confidence: "high",
+        evidence: [],
+        evidenceUnavailableReason: "Editorial update",
+        validation: [],
+        validationNotRunReason: "No executable change",
+      },
+    });
+    expect((await preKind.versions(created.skillId)).map((v) => v.id)).toContain(
+      created.versionId,
+    );
+    const [candidate] = (await preKind.candidates(created.skillId)) as {
+      review: { id: string; updatedAt: string };
+    }[];
+    expect(candidate?.review.id).toBe(amended.versionId);
+    const decision = (await preKind.decide(
+      created.skillId,
+      amended.versionId,
+      candidate?.review.updatedAt ?? "",
+      true,
+      "Clearer",
+      "approve-pre-kind",
+    )) as { result: { candidate: { state: string } } };
+    expect(decision.result.candidate.state).toBe("published");
+    // A skill is found on the skills page, so no kind probe is sent for it.
+    expect(probes).toBe(0);
+    await expect(preKind.versions("skill:missing")).rejects.toThrow("SKILL_NOT_FOUND");
+    await expect(preKind.candidates("skill:missing")).rejects.toThrow(
+      "SKILL_NOT_FOUND",
+    );
+    await expect(
+      preKind.decide(
+        "skill:missing",
+        "version:missing",
+        "",
+        true,
+        "No",
+        "decide-missing",
+      ),
+    ).rejects.toThrow("SKILL_NOT_FOUND");
+    // The server's lack of kinds is learned once.
+    expect(probes).toBe(1);
+    // Any other rejection still reaches the caller.
+    const rejecting = new CloudWorkspaceProvider(workspace, {
+      ...transport,
+      async call(name, args) {
+        if (name === "skills_list" && "kind" in args) throw rejection("limit");
+        return transport.call(name, args);
+      },
+    });
+    await expect(rejecting.versions("skill:missing")).rejects.toMatchObject({
+      code: "CLOUD_REQUEST_REJECTED",
+    });
+  });
+  it("creates through the shared immutable bundle contract", async () => {
+    const { cloud } = fixture();
+    const created = await cloud.create(request);
+    expect(created.skillId).toBeTruthy();
+    expect(
+      (await cloud.retrieve(created.skillId, created.versionId)).bundle.skill.name,
+    ).toBe(request.name);
+  });
+  it("uses immutable metadata and verifies every file instead of mutable catalog metadata", async () => {
+    const { local, cloud, calls } = fixture();
+    const initial = await local.create(request);
+    const localSnapshot = await local.retrieve(initial.skillId);
+    const cloudSnapshot = await cloud.retrieve(initial.skillId);
+    expect(cloudSnapshot.bundle.digest).toBe(localSnapshot.bundle.digest);
+    expect(cloudSnapshot.bundle.skill.description).toBe(request.description);
+    expect(cloudSnapshot.skill.description).toBe(request.description);
+    expect(calls.filter((name) => name === "skill_asset_retrieve")).toHaveLength(2);
+    expect(requireValue((await cloud.list())[0]).id).toBe(initial.skillId);
+    expect(requireValue((await cloud.versions(initial.skillId))[0]).id).toBe(
+      initial.versionId,
+    );
+  });
+  it("rejects a result from another account/workspace and corrupt assets", async () => {
+    const { local, workspace, transport } = fixture();
+    const initial = await local.create(request);
+    const wrong = new CloudWorkspaceProvider(
+      { ...workspace, id: "workspace:other" },
+      transport,
+    );
+    await expect(wrong.retrieve(initial.skillId)).rejects.toThrow("WORKSPACE_MISMATCH");
+    const corrupt = new CloudWorkspaceProvider(workspace, {
+      ...transport,
+      async call(name, args) {
+        const result = await transport.call(name, args);
+        return name === "skill_asset_retrieve"
+          ? {
+              ...(result as object),
+              text: "x".repeat(String((result as { text: string }).text).length),
+            }
+          : result;
+      },
+    });
+    await expect(corrupt.retrieve(initial.skillId)).rejects.toThrow("DIGEST_MISMATCH");
+  });
+  it("exports a stable workspace and bundle slug mismatch as an invalid skill, not a change", async () => {
+    const { local, workspace, transport } = fixture();
+    const created = await local.create(request);
+    // The workspace slug differs from the slug in the published skill.json,
+    // in every listing or only in the second one.
+    const renamed = (renameListing: (listing: number) => boolean) => {
+      let listings = 0;
+      return new CloudWorkspaceProvider(workspace, {
+        ...transport,
+        async call(name, args) {
+          const result = (await transport.call(name, args)) as {
+            skills?: { id: string; slug: string }[];
+          };
+          if (name !== "skills_list" || !renameListing(listings++)) return result;
+          return {
+            ...result,
+            skills: result.skills?.map((s) =>
+              s.id === created.skillId ? { ...s, slug: "renamed" } : s,
+            ),
+          };
+        },
+      });
+    };
+    await expect(workspaceRepository(renamed(() => true))).rejects.toMatchObject({
+      code: "EXPORT_INVALID",
+      message: `Skill ${created.skillId} cannot be exported because its published bundle declares the slug example, not the workspace slug "renamed"`,
+    });
+    await expect(
+      workspaceRepository(renamed((listing) => listing > 0)),
+    ).rejects.toMatchObject({ code: "EXPORT_STATE_CHANGED" });
+    expect(
+      (await workspaceRepository(renamed(() => false))).has("skills/example/SKILL.md"),
+    ).toBe(true);
+  });
+  it("caches cloud instructions reads without queueing skill usage", async () => {
+    const { cloud, local, workspace } = fixture();
+    const document = await local.create({
+      ...request,
+      kind: "instructions",
+      assets: [],
+    });
+    const created = await local.create({
+      ...request,
+      slug: "skill",
+      idempotencyKey: "create-skill",
+    });
+    const runtime = new Runtime(local.store);
+    local.store.set("analytics:consent", true);
+    const read = await cloud.retrieve(document.skillId);
+    runtime.observeRead(read, "codex");
+    expect(runtime.usage.report()).toMatchObject({ counts: {}, pending: 0 });
+    const { workspaceKey } = await import("./contracts.js");
+    expect(
+      local.store.entries(`cache:${workspaceKey(workspace)}:${document.skillId}:`),
+    ).toEqual([
+      [
+        `cache:${workspaceKey(workspace)}:${document.skillId}:${read.version.id}`,
+        expect.objectContaining({
+          skill: expect.objectContaining({
+            id: document.skillId,
+            kind: "instructions",
+          }),
+          digest: read.bundle.digest,
+        }),
+      ],
+    ]);
+    await expect(local.store.bundle(read.bundle.digest)).resolves.toMatchObject({
+      digest: read.bundle.digest,
+    });
+    runtime.observeRead(await cloud.retrieve(created.skillId), "codex");
+    const membership = new Set((await cloud.list()).map((item) => item.id));
+    expect(
+      await runtime.usage.upload(
+        async (events) =>
+          Promise.all(events.map((event) => cloud.reportUsage(event, membership))),
+        workspaceKey(workspace),
+      ),
+    ).toBe(1);
+    expect(runtime.usage.report()).toMatchObject({ pending: 0, quarantined: 0 });
+  });
+  it("sends idempotent usage receipts only for the exact qualified cloud workspace", async () => {
+    const { cloud, local, workspace } = fixture();
+    const initial = await local.create(request);
+    const event = {
+      id: randomUUID(),
+      timestamp: new Date().toISOString(),
+      type: "skill_invoked_observed" as const,
+      workspace: (await import("./contracts.js")).workspaceKey(workspace),
+      skillId: initial.skillId,
+      versionId: initial.versionId,
+      projectionId: null,
+      installationId: randomUUID(),
+      agent: "codex",
+      model: "unknown",
+      modelTrust: "caller-declared" as const,
+      sessionId: null,
+      delivery: "live-cli" as const,
+      freshness: "verified" as const,
+      confidence: "observed" as const,
+      evidence: null,
+    };
+    expect(await cloud.reportUsage(event)).toBe(event.id);
+    await expect(cloud.reportUsage({ ...event, workspace: "other" })).rejects.toThrow(
+      "USAGE_SCOPE_INVALID",
+    );
+    await expect(
+      cloud.reportUsage({ ...event, type: "skill_success_verified" }),
+    ).rejects.toThrow("USAGE_SCOPE_INVALID");
+  });
+  it("never follows a foreign authenticated asset download", async () => {
+    const { McpTransport } = await import("./cloud-provider.js");
+    const transport = new McpTransport(
+      "https://mcp.example.com/mcp",
+      async () => "secret",
+    );
+    await expect(
+      transport.download("https://evil.example/asset", 100),
+    ).rejects.toBeInstanceOf(RuntimeError);
+  });
+});

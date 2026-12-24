@@ -1,0 +1,46 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "skillplane-app-dev",
+  "main": ".svelte-kit/cloudflare/_worker.js",
+  "compatibility_date": "2026-05-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "assets": {
+    "binding": "ASSETS",
+    "directory": ".svelte-kit/cloudflare"
+  },
+  "routes": [
+    {
+      "pattern": "skillplane-app.21n.dev",
+      "custom_domain": true
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "SKILL_BUNDLES",
+      "bucket_name": "skillplane-skill-bundles-dev"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "SEND_EMAIL",
+      "allowed_sender_addresses": ["no-reply@skillplane-auth.21n.dev"],
+      "remote": true
+    }
+  ],
+  "vars": {
+    "RUNTIME_ENV": "preview",
+    "DATABASE_ADAPTER": "postgres",
+    "AUTH_MODE": "otp",
+    "EMAIL_PROVIDER": "cloudflare-email",
+    "OAUTH_ISSUER": "https://skillplane-app.21n.dev",
+    "OAUTH_RESOURCE": "https://skillplane-mcp.21n.dev/mcp",
+    "TURNSTILE_ALLOWED_HOSTNAMES": "skillplane-app.21n.dev",
+    "SKILLPLANE_OTP_FROM": "Skillplane Dev <no-reply@skillplane-auth.21n.dev>"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "redact_query_string": true
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "@skillplane/docs",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "node ../scripts/brand.mjs && next dev --hostname 127.0.0.1 --port 5175",
+    "build": "node ../scripts/brand.mjs && next build",
+    "typecheck": "node ../scripts/brand.mjs && tsc --noEmit",
+    "preview": "node ../scripts/brand.mjs && opennextjs-cloudflare build && opennextjs-cloudflare preview",
+    "deploy:check": "node ../scripts/brand.mjs && opennextjs-cloudflare build && wrangler deploy --dry-run --outdir dist-worker",
+    "deploy": "node ../scripts/brand.mjs && opennextjs-cloudflare build && opennextjs-cloudflare deploy"
+  },
+  "dependencies": {
+    "@21n/fonts": "catalog:",
+    "@phosphor-icons/react": "catalog:",
+    "fumadocs-core": "catalog:",
+    "fumadocs-mdx": "catalog:",
+    "fumadocs-ui": "catalog:",
+    "next": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "devDependencies": {
+    "@opennextjs/cloudflare": "catalog:",
+    "@tailwindcss/postcss": "catalog:",
+    "@types/mdx": "catalog:",
+    "@types/node": "22.20.1",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "tailwindcss": "catalog:",
+    "typescript": "catalog:",
+    "wrangler": "catalog:"
+  }
+}

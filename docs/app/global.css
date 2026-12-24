@@ -1,0 +1,35 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+@import "@21n/fonts/styles.css";
+
+:root {
+  --font-sans: "Twenty One Native", ui-sans-serif, system-ui, sans-serif;
+  --color-fd-primary: #a844f3;
+}
+
+html,
+body {
+  overscroll-behavior: none;
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+.skillplane-logo {
+  display: block;
+  width: 1.85rem;
+  height: auto;
+  flex-shrink: 0;
+}
+
+/* Fumadocs marks the dark theme with .dark on the root element. */
+.dark .skillplane-logo-light,
+:root:not(.dark) .skillplane-logo-dark {
+  display: none;
+}
+
+::selection {
+  background: rgb(168 68 243 / 32%);
+}

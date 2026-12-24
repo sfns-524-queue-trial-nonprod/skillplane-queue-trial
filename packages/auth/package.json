@@ -1,0 +1,47 @@
+{
+  "name": "@skillplane/auth",
+  "version": "0.0.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./session": {
+      "types": "./src/session.ts",
+      "development": "./src/session.ts",
+      "default": "./dist/session.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "typecheck": "tsc --project tsconfig.json --noEmit",
+    "test:unit": "vitest run --exclude 'dist/**' src",
+    "test:integration": "vitest run --exclude 'dist/**' tests/integration",
+    "test:security": "vitest run --exclude 'dist/**' tests/security"
+  },
+  "dependencies": {
+    "@authfn/api-keys": "catalog:",
+    "@authfn/email-otp": "catalog:",
+    "@authfn/multi-region": "catalog:",
+    "@skillplane/authfn-mcp-oauth": "workspace:*",
+    "@skillplane/db": "workspace:*",
+    "@skillplane/domain": "workspace:*",
+    "authfn": "catalog:",
+    "hono": "catalog:",
+    "pg": "catalog:"
+  },
+  "devDependencies": {
+    "@skillplane/email": "workspace:*",
+    "@types/pg": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

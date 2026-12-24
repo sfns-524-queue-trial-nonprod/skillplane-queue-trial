@@ -1,0 +1,146 @@
+/* Colours for both themes, type and radii come from the pinned Skillplane brand version (scripts/brand.mjs writes
+   ../brand/tokens.css, the shared --skillplane-* tokens). The --sp-* names below are the app's names for them. */
+@import "../brand/tokens.css";
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Neutral and semantic color roles. */
+  --sp-color-canvas: var(--skillplane-ui-canvas);
+  --sp-color-surface: var(--skillplane-ui-surface);
+  --sp-color-surface-raised: var(--skillplane-ui-surface-raised);
+  --sp-color-surface-muted: var(--skillplane-ui-surface-muted);
+  --sp-color-surface-hover: var(--skillplane-ui-surface-hover);
+  --sp-color-border: var(--skillplane-ui-border);
+  --sp-color-border-strong: var(--skillplane-ui-border-strong);
+  --sp-color-text: var(--skillplane-ui-text);
+  --sp-color-text-muted: var(--skillplane-ui-text-muted);
+  --sp-color-text-subtle: var(--skillplane-ui-text-subtle);
+  --sp-color-accent: var(--skillplane-ui-accent);
+  --sp-color-accent-hover: var(--skillplane-ui-accent-hover);
+  --sp-color-accent-soft: var(--skillplane-ui-accent-soft);
+  --sp-color-accent-text: var(--skillplane-ui-accent-text);
+  --sp-color-success: var(--skillplane-ui-success);
+  --sp-color-success-soft: var(--skillplane-ui-success-soft);
+  --sp-color-warning: var(--skillplane-ui-warning);
+  --sp-color-warning-soft: var(--skillplane-ui-warning-soft);
+  --sp-color-danger: var(--skillplane-ui-danger);
+  --sp-color-danger-hover: var(--skillplane-ui-danger-hover);
+  --sp-color-danger-soft: var(--skillplane-ui-danger-soft);
+  --sp-color-info: var(--skillplane-ui-info);
+  --sp-color-info-soft: var(--skillplane-ui-info-soft);
+  --sp-color-overlay: var(--skillplane-ui-overlay);
+  --sp-color-focus: var(--skillplane-ui-focus);
+  --sp-color-skeleton: var(--skillplane-ui-skeleton);
+
+  /* Typography. */
+  --sp-font-sans: var(--skillplane-font-sans);
+  --sp-font-mono: var(--skillplane-font-mono);
+  --sp-font-size-1: var(--skillplane-font-size-1);
+  --sp-font-size-2: var(--skillplane-font-size-2);
+  --sp-font-size-3: var(--skillplane-font-size-3);
+  --sp-font-size-4: var(--skillplane-font-size-4);
+  --sp-font-size-5: var(--skillplane-font-size-5);
+  --sp-font-size-6: var(--skillplane-font-size-6);
+  --sp-font-size-7: var(--skillplane-font-size-7);
+  --sp-line-tight: 1.25;
+  --sp-line-normal: 1.5;
+  --sp-weight-regular: var(--skillplane-font-weight-regular);
+  --sp-weight-medium: var(--skillplane-font-weight-medium);
+  --sp-weight-semibold: var(--skillplane-font-weight-semibold);
+  --sp-weight-bold: var(--skillplane-font-weight-bold);
+
+  /* Four-pixel spacing scale. */
+  --sp-space-0: 0;
+  --sp-space-1: 0.25rem;
+  --sp-space-2: 0.5rem;
+  --sp-space-3: 0.75rem;
+  --sp-space-4: 1rem;
+  --sp-space-5: 1.25rem;
+  --sp-space-6: 1.5rem;
+  --sp-space-8: 2rem;
+  --sp-space-10: 2.5rem;
+  --sp-space-12: 3rem;
+  --sp-space-16: 4rem;
+
+  /* Shape, elevation, motion, and density. */
+  --sp-radius-sm: var(--skillplane-radius-sm);
+  --sp-radius-md: var(--skillplane-radius-md);
+  --sp-radius-lg: var(--skillplane-radius-lg);
+  --sp-radius-xl: var(--skillplane-radius-xl);
+  --sp-radius-round: 999px;
+  --sp-shadow-sm: 0 1px 2px rgb(0 0 0 / 24%);
+  --sp-shadow-md: 0 10px 30px rgb(0 0 0 / 30%);
+  --sp-shadow-lg: 0 28px 90px rgb(0 0 0 / 46%);
+  --sp-duration-fast: 110ms;
+  --sp-duration-normal: 180ms;
+  --sp-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --sp-control-height: 2rem;
+  --sp-control-padding-x: 0.625rem;
+  --sp-row-height: 2.5rem;
+  --sp-sidebar-width: 15rem;
+  --sp-topbar-height: 3.25rem;
+  --sp-z-dropdown: 40;
+  --sp-z-overlay: 50;
+  --sp-z-toast: 60;
+
+  /* Phosphor icon contract. */
+  --sp-icon-xs: 0.75rem;
+  --sp-icon-sm: 0.875rem;
+  --sp-icon-md: 1rem;
+  --sp-icon-lg: 1.25rem;
+  --sp-icon-xl: 1.5rem;
+
+  /* Compatibility aliases for pre-design-system application screens. */
+  --background: var(--sp-color-canvas);
+  --surface: var(--sp-color-surface);
+  --surface-raised: var(--sp-color-surface-raised);
+  --surface-subtle: var(--sp-color-surface-muted);
+  --border: var(--sp-color-border);
+  --border-strong: var(--sp-color-border-strong);
+  --text: var(--sp-color-text);
+  --text-secondary: var(--sp-color-text-muted);
+  --text-tertiary: var(--sp-color-text-subtle);
+  --accent: var(--sp-color-accent);
+  --accent-hover: var(--sp-color-accent-hover);
+  --accent-soft: var(--sp-color-accent-soft);
+  --accent-text: var(--sp-color-accent-text);
+  --success: var(--sp-color-success);
+  --danger: var(--sp-color-danger);
+  --danger-soft: var(--sp-color-danger-soft);
+  --warning: var(--sp-color-warning);
+  --shadow: rgb(0 0 0 / 30%);
+}
+
+/* Light shadows follow the same scheme as the brand colours: data-theme, else the system preference. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --sp-shadow-sm: 0 1px 2px rgb(35 19 46 / 8%);
+  --sp-shadow-md: 0 10px 30px rgb(35 19 46 / 12%);
+  --sp-shadow-lg: 0 24px 80px rgb(35 19 46 / 18%);
+  --shadow: rgb(35 19 46 / 10%);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --sp-shadow-sm: 0 1px 2px rgb(35 19 46 / 8%);
+    --sp-shadow-md: 0 10px 30px rgb(35 19 46 / 12%);
+    --sp-shadow-lg: 0 24px 80px rgb(35 19 46 / 18%);
+    --shadow: rgb(35 19 46 / 10%);
+  }
+}
+
+:root[data-density="comfortable"] {
+  --sp-control-height: 2.5rem;
+  --sp-control-padding-x: 0.75rem;
+  --sp-row-height: 3rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --sp-duration-fast: 0ms;
+    --sp-duration-normal: 0ms;
+  }
+}

@@ -1,0 +1,168 @@
+packages:
+  - app
+  - docs
+  - mcp
+  - projection
+  - packages/*
+
+allowBuilds:
+  core-js: false
+  esbuild: true
+  protobufjs: true
+  sharp: true
+  workerd: true
+
+overrides:
+  # AuthFn plugins pin the older core. Share one runtime so error classes and
+  # explicitly unowned API-key issuance use the same published implementation.
+  authfn: "catalog:"
+  # sendfn's APNs transport is not used by Skillplane, but it remains in the
+  # production dependency graph. Pin its JWT implementation above all known
+  # algorithm/cache/empty-secret advisories.
+  fast-jwt: 6.2.4
+  # AJV and PostCSS allow these patched versions, but the lockfile predates the
+  # corresponding host-confusion and zero-size generator advisories.
+  fast-uri: 3.1.9
+  nanoid: 3.3.18
+
+catalog:
+  "@21n/fonts": 1.0.1
+  "@opennextjs/cloudflare": 1.20.2
+  "@phosphor-icons/react": 2.1.10
+  "@tailwindcss/postcss": 4.3.3
+  "@types/mdx": 2.0.13
+  "@axe-core/playwright": 4.12.1
+  "@authfn/core": 0.1.1
+  "@authfn/client": 0.6.1
+  authfn: 0.11.0
+  "@authfn/api-keys": 0.3.3
+  "@authfn/email-otp": 0.2.2
+  "@authfn/multi-region": 0.3.0
+  "@cloudflare/workers-types": 5.20260722.1
+  "@datafn/client": 0.1.12
+  "@datafn/core": 0.1.5
+  "@datafn/server": 0.5.1
+  "@sveltejs/adapter-cloudflare": 7.2.9
+  "@sveltejs/kit": 2.70.1
+  "@sveltejs/vite-plugin-svelte": 7.2.0
+  "@tailwindcss/vite": 4.3.3
+  "@superfunctions/db": 0.4.0
+  "@superfunctions/middleware": 0.4.0
+  "@types/pg": 8.20.0
+  "@types/react": 19.2.14
+  "@types/react-dom": 19.2.3
+  "@playwright/test": 1.62.0
+  "@modelcontextprotocol/sdk": 1.32.2
+  drizzle-kit: 0.31.10
+  drizzle-orm: 0.45.2
+  diff: 9.0.0
+  fast-check: 4.9.0
+  fflate: 0.8.3
+  fumadocs-core: 16.14.0
+  fumadocs-mdx: 15.2.2
+  fumadocs-ui: 16.14.0
+  hono: 4.12.32
+  next: 16.3.0
+  pg: 8.22.0
+  phosphor-svelte: 3.1.0
+  posthog-js: 1.415.2
+  react: 19.2.8
+  react-dom: 19.2.8
+  sendfn: 0.0.5
+  svelte: 5.56.8
+  svelte-check: 4.7.3
+  tailwindcss: 4.3.3
+  typescript: 6.0.3
+  vite: 8.1.5
+  vitest: 4.1.10
+  wrangler: 4.115.0
+  zod: 4.4.3
+
+minimumReleaseAgeStrict: true
+# 21n product scopes and packages published by the npm maintainer 21native.
+minimumReleaseAgeExclude:
+  - "@21n/*"
+  - "@21native/*"
+  - "@apifn/*"
+  - "@authfn/*"
+  - "@billfn/*"
+  - "@botfn/*"
+  - "@browsefn/*"
+  - "@cachefn/*"
+  - "@catchfn/*"
+  - "@chartfn/*"
+  - "@cifn/*"
+  - "@clifn/*"
+  - "@cmsfn/*"
+  - "@compfn/*"
+  - "@contentfn/*"
+  - "@datafn/*"
+  - "@devfn/*"
+  - "@diffpanel/*"
+  - "@docsfn/*"
+  - "@drawfn/*"
+  - "@extfn/*"
+  - "@filefn/*"
+  - "@flowfn/*"
+  - "@hostfn/*"
+  - "@iconfn/*"
+  - "@iterbar/*"
+  - "@langfn/*"
+  - "@logfn/*"
+  - "@mailfn/*"
+  - "@mcpfn/*"
+  - "@mdfn/*"
+  - "@memoryfn/*"
+  - "@memotron/*"
+  - "@nucleum/*"
+  - "@plugfn/*"
+  - "@pointron/*"
+  - "@probefn/*"
+  - "@recfn/*"
+  - "@reviewfn/*"
+  - "@searchfn/*"
+  - "@secfn/*"
+  - "@sendfn/*"
+  - "@stateplane/*"
+  - "@subset.dev/*"
+  - "@superfunctions/*"
+  - "@testfn/*"
+  - "@uifn/*"
+  - "@userfn/*"
+  - "@watchfn/*"
+  - authfn
+  - billfn
+  - browsefn
+  - catchfn
+  - chartfn
+  - cmsfn
+  - compfn
+  - conduct-backend
+  - conduct-cli
+  - deargather
+  - devfunction
+  - devroll
+  - diffpanel
+  - docsfn
+  - drawfn
+  - filefn
+  - flowfn
+  - hostfn
+  - iterbar
+  - langfn
+  - localfn
+  - mailfn
+  - memoryfn
+  - outright
+  - plugfn
+  - pointron
+  - reviewfn
+  - searchfn
+  - secfn
+  - sendfn
+  - skillplane
+  - stateplane
+  - subset.dev
+  - superfunctions
+  - uifn
+  - userfn

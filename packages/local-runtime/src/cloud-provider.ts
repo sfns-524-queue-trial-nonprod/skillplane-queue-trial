@@ -1,0 +1,506 @@
+import type { UsageEvent } from "./analytics.js";
+import { requireValue } from "./contracts.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  bundleEntrypoint,
+  bundleJsonSchema,
+  bundleKind,
+  canonicalizeBundleFiles,
+} from "@skillplane/storage";
+import {
+  mcpErrorSchema,
+  skillRetrieveOutputSchema,
+  skillAssetRetrieveOutputSchema,
+  skillsListOutputSchema,
+  skillVersionsListOutputSchema,
+  skillCreateOutputSchema,
+  skillAmendOutputSchema,
+  skillCandidatesListOutputSchema,
+  skillCandidateDecisionOutputSchema,
+  skillUsageReportOutputSchema,
+  type CallerDeclaration,
+  type SkillsListOutput,
+} from "@skillplane/mcp-schema";
+import {
+  workspaceKey,
+  declaredCaller,
+  CLIENT_NAME,
+  CLIENT_VERSION,
+  RuntimeError,
+  type WorkspaceProvider,
+  type WorkspaceRef,
+  type SkillInfo,
+  type PublishedSkill,
+  type VersionInfo,
+  type Snapshot,
+  type CreateRequest,
+  type AmendRequest,
+} from "./contracts.js";
+import { type Profiles } from "./profiles.js";
+import { hash } from "./files.js";
+import { z } from "zod";
+export interface CloudTransport {
+  call(name: string, args: Record<string, unknown>): Promise<unknown>;
+  download(url: string, max: number): Promise<Uint8Array>;
+}
+// McpFn's invalid-arguments payload, as McpTransport reports it in text content
+// or structured content of a CLOUD_REQUEST_REJECTED error.
+const invalidArgumentsSchema = z.object({
+  error: z.object({
+    code: z.literal("MCPFN_INVALID_ARGUMENTS"),
+    details: z.object({
+      issues: z.array(
+        z.object({
+          keyword: z.string(),
+          instancePath: z.string(),
+          rejectedProperty: z.string().optional(),
+        }),
+      ),
+    }),
+  }),
+});
+const textContentSchema = z.array(
+  z.object({ type: z.string(), text: z.string().optional() }),
+);
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+// True when the server's input schema rejected an undeclared top-level argument.
+export function rejectsArgument(error: unknown, property: string): boolean {
+  if (!(error instanceof RuntimeError) || error.code !== "CLOUD_REQUEST_REJECTED")
+    return false;
+  const value = parseJson(error.message);
+  const content = textContentSchema.safeParse(value);
+  const payloads = content.success
+    ? content.data.flatMap((item) =>
+        item.type === "text" && item.text !== undefined ? [parseJson(item.text)] : [],
+      )
+    : [value];
+  return payloads.some((payload) => {
+    const parsed = invalidArgumentsSchema.safeParse(payload);
+    return (
+      parsed.success &&
+      parsed.data.error.details.issues.some(
+        (issue) =>
+          issue.keyword === "additionalProperties" &&
+          (issue.instancePath === "/" || issue.instancePath === "") &&
+          issue.rejectedProperty === property,
+      )
+    );
+  });
+}
+export class McpTransport implements CloudTransport {
+  constructor(
+    readonly endpoint: string,
+    readonly token: () => Promise<string>,
+  ) {}
+  async call(name: string, args: Record<string, unknown>): Promise<unknown> {
+    const client = new Client({ name: CLIENT_NAME, version: CLIENT_VERSION });
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(this.endpoint), {
+          requestInit: {
+            headers: { Authorization: `Bearer ${await this.token()}` },
+            signal: AbortSignal.timeout(15000),
+            redirect: "error",
+          },
+        }),
+      );
+      const result = await client.callTool({ name, arguments: args }, undefined, {
+        timeout: 15000,
+      });
+      if (result.isError) {
+        const parsed = mcpErrorSchema.safeParse(result.structuredContent);
+        if (parsed.success)
+          throw new RuntimeError(parsed.data.error.code, parsed.data.error.message);
+        throw new RuntimeError(
+          "CLOUD_REQUEST_REJECTED",
+          JSON.stringify(result.structuredContent ?? result.content),
+        );
+      }
+      if (result.structuredContent) return result.structuredContent;
+      const content = result.content as {
+        type: string;
+        text?: string;
+      }[];
+      const text = content.find((c) => c.type === "text")?.text;
+      if (!text) throw new RuntimeError("CLOUD_RESPONSE_INVALID");
+      return JSON.parse(text) as unknown;
+    } catch (e) {
+      if (e instanceof RuntimeError) throw e;
+      throw new RuntimeError(
+        "CLOUD_UNAVAILABLE",
+        "Cloud connection failed or credentials expired",
+      );
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+  }
+  async download(url: string, max: number): Promise<Uint8Array> {
+    if (new URL(url).origin !== new URL(this.endpoint).origin)
+      throw new RuntimeError("DOWNLOAD_ORIGIN_INVALID");
+    try {
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${await this.token()}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!response.ok || !response.body) throw new RuntimeError("CLOUD_UNAVAILABLE");
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > max) throw new RuntimeError("ASSET_TOO_LARGE");
+          chunks.push(value);
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+      return Buffer.concat(chunks);
+    } catch (error) {
+      if (error instanceof RuntimeError) throw error;
+      throw new RuntimeError("CLOUD_UNAVAILABLE", "Asset download failed");
+    }
+  }
+}
+export class CloudWorkspaceProvider implements WorkspaceProvider {
+  constructor(
+    readonly workspace: Extract<
+      WorkspaceRef,
+      {
+        provider: "cloud";
+      }
+    >,
+    readonly transport: CloudTransport,
+    readonly caller: CallerDeclaration = declaredCaller(),
+  ) {}
+  static fromProfiles(
+    workspace: Extract<
+      WorkspaceRef,
+      {
+        provider: "cloud";
+      }
+    >,
+    profiles: Profiles,
+    caller = declaredCaller(),
+  ): CloudWorkspaceProvider {
+    const profile = profiles.get(workspace.profile, workspace.endpoint);
+    return new CloudWorkspaceProvider(
+      workspace,
+      new McpTransport(workspace.endpoint, () =>
+        profiles.secrets.get(profile.credentialRef),
+      ),
+      caller,
+    );
+  }
+  private listsInstructions = true;
+  private call(name: string, args: Record<string, unknown>): Promise<unknown> {
+    return this.transport.call(name, { ...args, caller: this.caller });
+  }
+  // Without a kind this lists skills only: skill projection, export and usage
+  // membership never consider instructions documents, and skills_list keeps
+  // its default kind so a pre-kind server accepts it.
+  list(kind: SkillInfo["kind"] = "skill"): Promise<SkillInfo[]> {
+    return kind === "skill" ? this.listKind("skill") : this.listInstructions();
+  }
+  private async listInstructions(): Promise<SkillInfo[]> {
+    if (!this.listsInstructions) return [];
+    try {
+      return await this.listKind("instructions");
+    } catch (error) {
+      // A pre-kind server rejects the kind argument and has no instructions.
+      if (!rejectsArgument(error, "kind")) throw error;
+      this.listsInstructions = false;
+      return [];
+    }
+  }
+  // Every active skill the credential can read, in any visibility; the listing
+  // reports each skill's current published version.
+  async publishedSkills(): Promise<PublishedSkill[]> {
+    return (await this.listed("skill")).flatMap((s) =>
+      s.archivedAt === null && s.currentVersion
+        ? [
+            {
+              id: s.id,
+              slug: s.slug,
+              versionId: s.currentVersion.id,
+              visibility: s.visibility,
+            },
+          ]
+        : [],
+    );
+  }
+  private async listKind(kind: SkillInfo["kind"]): Promise<SkillInfo[]> {
+    return (await this.listed(kind)).map((s) => ({
+      id: s.id,
+      slug: s.slug,
+      name: s.name,
+      description: s.summary,
+      kind: s.kind ?? ("skill" as const),
+    }));
+  }
+  private async listed(kind: SkillInfo["kind"]): Promise<SkillsListOutput["skills"]> {
+    const items: SkillsListOutput["skills"] = [];
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    do {
+      const page = skillsListOutputSchema.parse(
+        await this.call("skills_list", {
+          workspace: { id: this.workspace.id },
+          limit: 100,
+          cursor,
+          // Omit the default so a pre-kind server still accepts skill listing.
+          ...(kind === "skill" ? {} : { kind }),
+        }),
+      );
+      if (
+        page.workspace.id !== this.workspace.id ||
+        page.skills.some((s) => s.workspaceId !== this.workspace.id)
+      )
+        throw new RuntimeError("WORKSPACE_MISMATCH");
+      if (page.skills.some((s) => (s.kind ?? "skill") !== kind))
+        throw new RuntimeError("SKILL_KIND_MISMATCH");
+      items.push(...page.skills);
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new RuntimeError("PAGINATION_INVALID");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+  }
+  // Check membership in this exact workspace before ID-only lifecycle
+  // operations, which apply to skills and instructions documents alike.
+  private async requireMember(skillId: string): Promise<void> {
+    if ((await this.listKind("skill")).some((s) => s.id === skillId)) return;
+    if ((await this.listInstructions()).some((s) => s.id === skillId)) return;
+    throw new RuntimeError("SKILL_NOT_FOUND");
+  }
+  async versions(skillId: string): Promise<VersionInfo[]> {
+    await this.requireMember(skillId);
+    const items: VersionInfo[] = [];
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    do {
+      const page = skillVersionsListOutputSchema.parse(
+        await this.call("skill_versions_list", {
+          skill: { id: skillId },
+          limit: 100,
+          cursor,
+        }),
+      );
+      if (page.skillId !== skillId) throw new RuntimeError("SKILL_MISMATCH");
+      items.push(...page.versions);
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new RuntimeError("PAGINATION_INVALID");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+  }
+  async retrieve(skillId: string, versionId?: string): Promise<Snapshot> {
+    const output = skillRetrieveOutputSchema.parse(
+      await this.call("skill_retrieve", {
+        skill: { id: skillId },
+        version: versionId
+          ? { selector: "versionId", versionId }
+          : { selector: "current" },
+      }),
+    );
+    if (
+      output.skill.workspaceId !== this.workspace.id ||
+      output.skill.id !== skillId ||
+      (versionId && output.version.id !== versionId)
+    )
+      throw new RuntimeError("WORKSPACE_MISMATCH");
+    const kind = output.skill.kind ?? ("skill" as const);
+    const entrypoint = kind === "instructions" ? "AGENTS.md" : "SKILL.md";
+    const files = new Map<string, Uint8Array>([
+      [entrypoint, Buffer.from(output.instructions)],
+    ]);
+    for (const descriptor of output.files) {
+      if (descriptor.path === entrypoint) continue;
+      const asset = skillAssetRetrieveOutputSchema.parse(
+        await this.call("skill_asset_retrieve", {
+          skill: { id: skillId },
+          version: { selector: "versionId", versionId: output.version.id },
+          path: descriptor.path,
+        }),
+      );
+      if (
+        asset.skillId !== skillId ||
+        asset.versionId !== output.version.id ||
+        asset.path !== descriptor.path ||
+        asset.bundleDigest !== output.version.digest
+      )
+        throw new RuntimeError("ASSET_IDENTITY_MISMATCH");
+      const max = Math.min(descriptor.byteSize, 5 * 1024 * 1024);
+      if (
+        descriptor.byteSize > max ||
+        (asset.delivery === "text" &&
+          Buffer.byteLength(requireValue(asset.text), "utf8") > max) ||
+        (asset.delivery === "base64" &&
+          requireValue(asset.base64).length > 4 * Math.ceil(max / 3))
+      )
+        throw new RuntimeError("ASSET_TOO_LARGE");
+      const bytes =
+        asset.delivery === "text"
+          ? Buffer.from(requireValue(asset.text))
+          : asset.delivery === "base64"
+            ? Buffer.from(requireValue(asset.base64), "base64")
+            : await this.transport.download(
+                requireValue(asset.url),
+                Math.min(descriptor.byteSize, 5 * 1024 * 1024),
+              );
+      if (hash(bytes) !== descriptor.sha256 || bytes.length !== descriptor.byteSize)
+        throw new RuntimeError("DIGEST_MISMATCH");
+      files.set(descriptor.path, bytes);
+    }
+    const immutableSkill = bundleJsonSchema.parse(
+      JSON.parse(new TextDecoder().decode(files.get("skill.json"))),
+    );
+    if (
+      bundleKind(immutableSkill) !== kind ||
+      bundleEntrypoint(immutableSkill) !== entrypoint
+    )
+      throw new RuntimeError("DIGEST_MISMATCH");
+    const bundle = await canonicalizeBundleFiles({ skill: immutableSkill, files });
+    if (bundle.digest !== output.version.digest)
+      throw new RuntimeError("DIGEST_MISMATCH");
+    return {
+      workspace: this.workspace,
+      skill: {
+        id: output.skill.id,
+        slug: immutableSkill.slug,
+        name: immutableSkill.name,
+        description: immutableSkill.description,
+        kind,
+      },
+      version: output.version,
+      bundle,
+    };
+  }
+  async reportUsage(
+    event: UsageEvent,
+    membership?: ReadonlySet<string>,
+  ): Promise<string> {
+    if (
+      event.workspace !== workspaceKey(this.workspace) ||
+      event.type === "skill_success_verified"
+    )
+      throw new RuntimeError("USAGE_SCOPE_INVALID");
+    if (
+      !(membership ?? new Set((await this.list()).map((skill) => skill.id))).has(
+        event.skillId,
+      )
+    )
+      throw new RuntimeError("SKILL_NOT_FOUND");
+    const {
+      id,
+      timestamp,
+      type,
+      installationId,
+      agent,
+      model,
+      sessionId,
+      delivery,
+      freshness,
+    } = event;
+    const output = skillUsageReportOutputSchema.parse(
+      await this.call("skill_usage_report", {
+        skill: { id: event.skillId },
+        versionId: event.versionId,
+        event: {
+          id,
+          timestamp,
+          type,
+          installationId,
+          agent,
+          model,
+          sessionId,
+          delivery,
+          freshness,
+        },
+      }),
+    );
+    if (output.acceptedId !== id) throw new RuntimeError("ANALYTICS_ACK_INVALID");
+    return id;
+  }
+  async create(request: CreateRequest): Promise<{
+    skillId: string;
+    versionId: string;
+  }> {
+    const output = skillCreateOutputSchema.parse(
+      await this.call("skill_create", {
+        ...request,
+        workspace: { id: this.workspace.id },
+      }),
+    );
+    if (output.skill.workspaceId !== this.workspace.id)
+      throw new RuntimeError("WORKSPACE_MISMATCH");
+    return { skillId: output.skill.id, versionId: output.version.id };
+  }
+  async amend(request: AmendRequest): Promise<{
+    skillId: string;
+    versionId: string;
+  }> {
+    await this.retrieve(request.skillId, request.baseVersionId);
+    const output = skillAmendOutputSchema.parse(
+      await this.call("skill_amend", request),
+    );
+    if (
+      output.skillId !== request.skillId ||
+      output.baseVersionId !== request.baseVersionId
+    )
+      throw new RuntimeError("SKILL_MISMATCH");
+    return { skillId: output.skillId, versionId: output.candidate.id };
+  }
+  async candidates(skillId: string): Promise<unknown> {
+    await this.requireMember(skillId);
+    let cursor: string | null = null;
+    const items = [];
+    const seen = new Set<string>();
+    do {
+      const page = skillCandidatesListOutputSchema.parse(
+        await this.call("skill_candidates_list", {
+          skill: { id: skillId },
+          limit: 100,
+          cursor,
+        }),
+      );
+      if (page.skillId !== skillId) throw new RuntimeError("SKILL_MISMATCH");
+      items.push(...page.candidates);
+      cursor = page.nextCursor;
+      if (cursor && seen.has(cursor)) throw new RuntimeError("PAGINATION_INVALID");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+  }
+  async decide(
+    skillId: string,
+    reviewId: string,
+    expectedUpdatedAt: string,
+    approve: boolean,
+    reason: string,
+    idempotencyKey: string,
+  ): Promise<unknown> {
+    await this.requireMember(skillId);
+    const output = skillCandidateDecisionOutputSchema.parse(
+      await this.call(approve ? "skill_candidate_approve" : "skill_candidate_reject", {
+        skill: { id: skillId },
+        reviewId,
+        expectedUpdatedAt,
+        reason,
+        idempotencyKey,
+      }),
+    );
+    if (output.skillId !== skillId) throw new RuntimeError("SKILL_MISMATCH");
+    return output;
+  }
+}
